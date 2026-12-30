@@ -4302,7 +4302,7 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
-        # A decode step's Engram value projections, beside the first layers.
+        # Overlap decode projections or independent prefill reads with early layers.
         self.engram_kv_stream = (
             device_module.Stream()
             if _is_cuda
@@ -4430,6 +4430,33 @@ class DeepseekV4Model(nn.Module):
             raise ValueError(
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
+
+    def _prefetch_engram_rows(self, hash_ids, forward_batch):
+        """Only independent RDMA lookups can move ahead of TP collectives."""
+        stream = self.engram_kv_stream
+        if (
+            stream is None
+            or hash_ids is None
+            or not hash_ids.numel()
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or is_cp_active(forward_batch)
+        ):
+            return {}
+        pending = {}
+        for i in self.engram_layout.layer_ids:
+            if not self.start_layer <= i < self.end_layer:
+                continue
+            engram = self.layers[i].engram
+            if engram is None or not engram.embed.prefetch_on_extend:
+                continue
+            # Both IDs and output stay live on the caller stream through
+            # Engram.forward, which joins this layer's event before projection.
+            ids = hash_ids[:, engram.layer_hash_index]
+            rows = engram.embed.new_rows(ids)
+            ready = torch.cuda.Event()
+            engram.embed.prefetch(ids, rows, stream, ready)
+            pending[i] = (rows, ready)
+        return pending
 
     def _hoist_engram_kv(
         self,
@@ -4562,6 +4589,7 @@ class DeepseekV4Model(nn.Module):
                 tail_in_graph=tail_in_graph,
             )
         saved_full = None
+        prefetched_rows = self._prefetch_engram_rows(hash_ids, forward_batch)
         hoisted_engram_kv = self._hoist_engram_kv(
             hash_ids, forward_batch, num_tokens=input_ids.shape[0]
         )
@@ -4742,6 +4770,7 @@ class DeepseekV4Model(nn.Module):
                         input_ids=input_ids,
                         cp_all_tokens=cp_extend,
                         gate_basis=gate_basis,
+                        prefetched=prefetched_rows.pop(i, None),
                     )
                 state = state.with_residual(hidden_states)
                 if _is_cuda:

@@ -89,8 +89,16 @@ part of its node's assigned hash columns into one shared staging buffer.
 The TP ranks must share `/dev/shm` with room for both layer shards
 (about 189 GiB for group size one). After a barrier, the Store publishes
 the columns and the adapter releases staging memory. Each caller looks up
-only its own tokens with global hash IDs. Both modes dequantize to BF16 on
-the caller's stream. The adapter requires the FP8 Engram checkpoint layout.
+only its own tokens with global hash IDs. Both modes require the FP8 Engram
+checkpoint layout and dequantize to BF16 on the lookup stream.
+
+For CUDA prefill with multiple RDMA shards and multi-stream overlap enabled,
+the model issues both lookups on a side stream once the hashes are ready.
+Each Engram layer waits for its own event before projecting the rows. In
+breakable CUDA graphs, these launches and waits run between segments on every
+replay. Decode, context-parallel prefill, local storage and group size one
+keep their original scheduling. The prefetch needs one BF16 output per layer
+until that layer consumes it (12 MiB per layer at 1,024 tokens per rank).
 
 ### Sharing a table across prefill and decode engines
 

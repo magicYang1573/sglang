@@ -13,6 +13,9 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import EngramLookup, cols_per_rank
 from sglang.srt.layers.engram import EngramEmbedding, shard_range
 from sglang.srt.mem_cache.engram import _parse_config, create_storage
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    eager_on_graph,
+)
 from sglang.srt.runtime_context import get_memory, get_parallel
 
 
@@ -60,7 +63,9 @@ class HiCacheEngramEmbedding(EngramEmbedding):
             raise ValueError("DeepSeek HiCache Engram requires 256-wide FP8 E4M3 rows")
         parallel = get_parallel()
         config = get_memory().hi_engram_config
-        self.remote = _parse_config(config).get("backend") == "deepep_rdma"
+        options = _parse_config(config)
+        self.remote = options.get("backend") == "deepep_rdma"
+        self.prefetch_on_extend = self.remote and options["group_size"] > 1
         if self.remote and parallel.nnodes != 1:
             raise ValueError("DeepSeek RDMA requires one node per TP engine")
         self.dim = dim
@@ -121,12 +126,24 @@ class HiCacheEngramEmbedding(EngramEmbedding):
 
     def _read(self, ids):
         out = self.new_rows(ids)
+        self._read_into(ids, out)
+        return out
+
+    @eager_on_graph
+    def prefetch(self, ids, out, stream, ready):
+        # Run between graph segments. A stream fork inside a captured segment
+        # would be joined at its first attention break, before the rows are used.
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            self._read_into(ids, out)
+            ready.record(stream)
+
+    def _read_into(self, ids, out):
         if ids.numel():
             packed = self.storage.lookup(ids)
             _unpack[(ids.numel(),)](
                 packed, out, DIM=self.dim, BLK=FP8_BLOCK_SIZE, num_warps=4
             )
-        return out
 
     def _owned_rows(self, indices):
         local = indices - self.row_start

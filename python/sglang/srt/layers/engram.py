@@ -1527,6 +1527,8 @@ class EngramEmbedding(nn.Module):
     acc_offload pool on Ascend A3/A5. Each rank loads its own row range.
     """
 
+    prefetch_on_extend = False
+
     def __init__(
         self,
         num_embeddings: int,
@@ -2262,12 +2264,16 @@ class Engram(nn.Module):
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
         gate_basis: torch.Tensor | None = None,
+        prefetched: tuple[torch.Tensor, torch.cuda.Event] | None = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
+        if prefetched is not None:
+            emb, ready = prefetched
+            _wait_engram_rows(ready)
+        elif (
             self.embed.staged_by_scheduler
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -2345,6 +2351,11 @@ class Engram(nn.Module):
             bad,
             hash_ids.shape[0],
         )
+
+
+@eager_on_graph
+def _wait_engram_rows(ready):
+    torch.cuda.current_stream().wait_event(ready)
 
 
 @eager_on_graph
