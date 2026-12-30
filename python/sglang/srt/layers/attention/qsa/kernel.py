@@ -53,7 +53,8 @@ def qsa_fast_topk(
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 
             return top_k_ragged_transform(
-                logits,
+                # Short prefills can return a view with a padded row stride.
+                logits.contiguous(),
                 torch.zeros_like(starts),
                 lengths,
                 topk,
