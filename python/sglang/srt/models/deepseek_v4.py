@@ -4454,7 +4454,18 @@ class DeepseekV4Model(nn.Module):
             ids = hash_ids[:, engram.layer_hash_index]
             rows = engram.embed.new_rows(ids)
             ready = torch.cuda.Event()
-            engram.embed.prefetch(ids, rows, stream, ready)
+            if engram.layer_hash_index == 0 and len(self.engram_layout.layer_ids) > 1:
+                engram.embed.prefetch_chunk(
+                    ids,
+                    rows,
+                    stream,
+                    ready,
+                    self.engram_hasher,
+                    forward_batch.engram_chunk,
+                    is_in_breakable_cuda_graph(),
+                )
+            else:
+                engram.embed.prefetch(ids, rows, stream, ready)
             pending[i] = (rows, ready)
         return pending
 

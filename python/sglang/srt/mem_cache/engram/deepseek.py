@@ -16,7 +16,11 @@ from sglang.srt.mem_cache.engram import _parse_config, create_storage
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
 from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.utils.device import async_h2d
 
 
 @triton.jit
@@ -68,6 +72,7 @@ class HiCacheEngramEmbedding(EngramEmbedding):
         self.prefetch_on_extend = self.remote and options["group_size"] > 1
         if self.remote and parallel.nnodes != 1:
             raise ValueError("DeepSeek RDMA requires one node per TP engine")
+        self._next_chunk = None
         self.dim = dim
         self.layer_id = layer_id
         self.tp_size = parallel.tp_size
@@ -137,6 +142,37 @@ class HiCacheEngramEmbedding(EngramEmbedding):
         with torch.cuda.stream(stream):
             self._read_into(ids, out)
             ready.record(stream)
+
+    @eager_on_graph
+    def prefetch_chunk(self, ids, out, stream, ready, hasher, chunk, replay):
+        # A captured batch has no request data. Resolve the live windows for
+        # each replay, including the n-1 predecessors at the chunk boundary.
+        if replay:
+            chunk = get_tc_piecewise_forward_context().forward_batch.engram_chunk
+        saved, self._next_chunk = self._next_chunk, None
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            if (
+                saved is not None
+                and chunk is not None
+                and saved[0] == chunk[0]
+                and saved[1].shape == out.shape
+            ):
+                out.copy_(saved[1])
+            else:
+                self._read_into(ids, out)
+            ready.record(stream)
+
+            # Queue behind the current read. The next Engram layer on this
+            # same stream joins all pending work before the batch can finish.
+            n = hasher.max_ngram_size
+            if chunk is None or len(chunk[1]) != ids.shape[0] + n - 1:
+                return
+            tokens = async_h2d(chunk[1], dtype=torch.int64, device=ids.device)
+            windows = tokens.unfold(0, n, 1).flip(1)
+            blocked = torch.zeros_like(windows, dtype=torch.bool)
+            future, _ = hasher.hash_windows(windows, blocked)
+            self._next_chunk = (chunk[1], self._read(future[:, 0]))
 
     def _read_into(self, ids, out):
         if ids.numel():

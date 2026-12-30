@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import warnings
+from array import array
 from dataclasses import dataclass
 from functools import lru_cache
 from math import lcm
@@ -876,6 +877,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # DeepSeek-V4.1 engram, extend only: the n - 1 tokens before each request's
     # first extend token, oldest first, [bs, n - 1] int32 (see EngramHasher).
     engram_history: Optional[torch.Tensor] = None
+    # Single-request prefill: exact token windows including n-1 predecessors.
+    engram_chunk: Optional[tuple[array, array]] = None
     engram_staged_rows: Optional[StagedRows] = None
 
     # For dumper: int-hashed request / bootstrap-room IDs (derived from rids)
@@ -1378,6 +1381,21 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ).to(device, non_blocking=True)
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
+                if (
+                    batch.engram_history is not None
+                    and len(batch.reqs) == 1
+                    and ret.forward_mode.is_extend_without_speculative()
+                    and not any(batch.encoder_swa_reset or ())
+                ):
+                    prefix, size = extend_prefix_lens[0], extend_seq_lens[0]
+                    back = batch.engram_history.shape[1]
+                    end = prefix + size
+                    tokens = batch.reqs[0].full_untruncated_fill_ids
+                    if size > back and end <= len(tokens):
+                        ret.engram_chunk = (
+                            tokens[max(0, prefix - back) : end],
+                            tokens[end - back : end + size],
+                        )
             else:
                 # gpu_only: device tensors handed in directly; leave *_cpu unset.
                 assert isinstance(extend_seq_lens, torch.Tensor)

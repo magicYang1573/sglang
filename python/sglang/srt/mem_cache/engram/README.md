@@ -100,6 +100,14 @@ replay. Decode, context-parallel prefill, local storage and group size one
 keep their original scheduling. The prefetch needs one BF16 output per layer
 until that layer consumes it (12 MiB per layer at 1,024 tokens per rank).
 
+On a single-request chunked prefill, the same stream can also look up the
+first Engram layer of the next full chunk. The first chunk still fetches on
+demand. The adapter keeps one extra BF16 chunk per rank and reuses it only
+when the input tokens, their n-gram predecessors and the output shape match.
+A different request window, a partial final chunk or a batch without this
+metadata uses the regular per-step lookup. The second layer's event covers
+the queued read before the next forward. Lookahead never commits history.
+
 ### Sharing a table across prefill and decode engines
 
 For a 3P1D deployment, start one engine per host. Use the same checkpoint,
@@ -185,10 +193,20 @@ identity, lookup-capacity, Master-address and session fields. The only optional
 remote override is `timeout`. Remote JSON does not use `local_dir` or
 `persistent`.
 
-To restrict NIC selection, set `NCCL_IB_HCA` before launch, for example
-`export NCCL_IB_HCA='=mlx5_0'`. This is the worker's NCCL configuration for both
-model and Engram communication. Otherwise NCCL selects devices using its
-existing configuration and topology discovery.
+NCCL selects devices using its topology discovery and configuration. To
+restrict the eligible NICs, set `NCCL_IB_HCA` before launch. This affects both
+model and Engram communication. On multi-NIC hosts, allow the GPU-local
+devices on each node. For example, on eight-GPU hosts with eight matching
+RoCE bonds, use the following setting on every engine:
+
+```bash
+export NCCL_IB_HCA='=mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4,mlx5_bond_5,mlx5_bond_6,mlx5_bond_7'
+```
+
+Check GPU affinity with `nvidia-smi topo -m` and verify per-port traffic
+during prefill. Pinning all callers to one NIC can queue many small row reads
+even at low average port utilization. The Mooncake P/D transfer device is
+configured separately with `--disaggregation-ib-device`.
 
 The Engram adapter constructs `EngramStoreConfig` and `EngramStore`, obtains
 placement before allocating the local weight buffer, then translates Qwen head
