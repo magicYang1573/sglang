@@ -65,12 +65,18 @@ For a two-node group, run this command on both hosts.
 ```bash
 export MOONCAKE_MASTER=master-host:50051
 export NCCL_CUMEM_ENABLE=1
+export NCCL_WIN_STRIDE=137438953472
 python -m sglang.launch_server \
   --model-path /models/DeepSeek-V4.1-Flash \
   --tp-size 8 --ep-size 8 --attn-dp-size 8 \
   --enable-hi-engram \
   --hi-engram-config '{"backend":"deepep_rdma","assignment":"auto","group_size":2}'
 ```
+
+Set the NCCL window stride before starting the engine. With group size one,
+each of the two layers needs a window of about 94.4 GiB. A 128 GiB stride
+accommodates either layer on systems where NCCL defaults to an 80 GiB window.
+The stride reserves address space. It does not allocate 128 GiB of GPU memory.
 
 For local storage, use `--enable-hi-engram` alone. Omit both HiCache flags
 to use native Engram. The native `--engram-config` and HiCache flags are
@@ -80,7 +86,8 @@ Each layer has its own Store. The adapter packs 256 E4M3 bytes followed by
 eight E8M0 scale bytes per row. Local storage retains the TP row partition
 and exchanges results between ranks. In RDMA mode, each rank loads a disjoint
 part of its node's assigned hash columns into one shared staging buffer.
-The TP ranks must share `/dev/shm` with room for both layer shards. After a barrier, the Store publishes
+The TP ranks must share `/dev/shm` with room for both layer shards
+(about 189 GiB for group size one). After a barrier, the Store publishes
 the columns and the adapter releases staging memory. Each caller looks up
 only its own tokens with global hash IDs. Both modes dequantize to BF16 on
 the caller's stream. The adapter requires the FP8 Engram checkpoint layout.
