@@ -1,0 +1,140 @@
+"""DeepSeek-V4.1 FP8 Engram rows backed by Mooncake EngramStore."""
+
+import contextlib
+import os
+import tempfile
+
+import torch
+import triton
+import triton.language as tl
+from torch import nn
+
+from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.arg_groups.engram_config import EngramLookup, cols_per_rank
+from sglang.srt.layers.engram import EngramEmbedding, shard_range
+from sglang.srt.mem_cache.engram import _parse_config, create_storage
+from sglang.srt.runtime_context import get_memory, get_parallel
+
+
+@triton.jit
+def _unpack(rows, output, DIM: tl.constexpr, BLK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, DIM)
+    width: tl.constexpr = DIM + DIM // BLK
+    value = (
+        tl.load(rows + row * width + col).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    )
+    exponent = tl.load(rows + row * width + DIM + col // BLK).to(tl.int32)
+    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    scale = tl.where(exponent == 0, 2.0**-127, scale)
+    tl.store(output + row * DIM + col, (value * scale).to(tl.bfloat16))
+
+
+def _shared_rows(group, rows, width):
+    size = rows * width
+    owner = group.rank_in_group == 0
+    with (
+        tempfile.NamedTemporaryFile(dir="/dev/shm")
+        if owner
+        else contextlib.nullcontext()
+    ) as file:
+        if owner:
+            os.posix_fallocate(file.fileno(), 0, size)
+        path = group.broadcast_object(file.name if owner else None, src=0)
+        data = torch.from_file(
+            path, shared=True, size=size, dtype=torch.uint8, device="cpu"
+        )
+        # Every rank must map the file before rank zero unlinks it.
+        group.barrier()
+    return data.view(rows, width)
+
+
+class HiCacheEngramEmbedding(EngramEmbedding):
+    """Local TP shards use native exchanges. RDMA serves each caller's own IDs."""
+
+    def __init__(
+        self, num_embeddings, dim, layer_id, column_bounds, *, weight_dtype, layout
+    ):
+        nn.Module.__init__(self)
+        if weight_dtype != torch.float8_e4m3fn or dim != 256:
+            raise ValueError("DeepSeek HiCache Engram requires 256-wide FP8 E4M3 rows")
+        parallel = get_parallel()
+        config = get_memory().hi_engram_config
+        self.remote = _parse_config(config).get("backend") == "deepep_rdma"
+        if self.remote and parallel.nnodes != 1:
+            raise ValueError("DeepSeek RDMA requires one node per TP engine")
+        self.dim = dim
+        self.layer_id = layer_id
+        self.tp_size = parallel.tp_size
+        self.host_table = self.peer = None
+        self._offload_backend = None
+        self.staged_by_scheduler = self._all_gather_columns = False
+        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+        self.lookup = (
+            EngramLookup.ALL_TO_ALL
+            if self._cols_per_rank and parallel.attn_dp_size == self.tp_size
+            else EngramLookup.ALL_REDUCE
+        )
+        self._derived_weight_cache_error = "HiCache Engram tables are immutable"
+        width = dim + dim // FP8_BLOCK_SIZE
+        self.storage = create_storage(
+            config,
+            head_bounds=column_bounds,
+            namespace=f"deepseek-v41-layer-{layer_id}",
+            row_bytes=width,
+        )
+        rank = parallel.tp_rank
+        if self.remote:
+            start, end = self.storage.row_start, self.storage.row_end
+            count = end - start
+            self.packed = _shared_rows(parallel.tp_group, count, width)
+            # Disjoint checkpoint reads fill one staging matrix per engine.
+            lo, hi = count * rank // self.tp_size, count * (rank + 1) // self.tp_size
+            self.row_start, self.rows = start + lo, hi - lo
+            local = self.packed[lo:hi]
+        else:
+            self.row_start, end = shard_range(
+                num_embeddings, column_bounds, rank, self.tp_size
+            )
+            self.rows = end - self.row_start
+            local = self.packed = torch.empty(
+                (self.rows, width), dtype=torch.uint8, device="cpu"
+            )
+        self.weight = nn.Parameter(
+            local[:, :dim].view(weight_dtype), requires_grad=False
+        )
+        self.scale = nn.Parameter(
+            local[:, dim:].view(torch.float8_e8m0fnu), requires_grad=False
+        )
+        self.weight.weight_loader = self._load_rows
+        self.scale.weight_loader = self._load_rows
+
+    def finish_load(self, label):
+        if self.packed is None:
+            raise RuntimeError("HiCache Engram tables are immutable")
+        if self.remote:
+            get_parallel().tp_group.barrier()
+        self.storage.initialize(self.packed)
+        self.weight.data = self.weight.new_empty(0)
+        self.scale.data = self.scale.new_empty(0)
+        self.packed = None
+
+    def _read(self, ids):
+        out = self.new_rows(ids)
+        if ids.numel():
+            packed = self.storage.lookup(ids)
+            _unpack[(ids.numel(),)](
+                packed, out, DIM=self.dim, BLK=FP8_BLOCK_SIZE, num_warps=4
+            )
+        return out
+
+    def _owned_rows(self, indices):
+        local = indices - self.row_start
+        return self._read(local.masked_fill((local < 0) | (local >= self.rows), -1))
+
+    def forward(self, indices, forward_batch=None, *, cp_all_tokens=False):
+        if self.remote:
+            if forward_batch is not None and forward_batch.forward_mode.is_idle():
+                return self.new_rows(indices).zero_()
+            return self._read(indices)
+        return super().forward(indices, forward_batch, cp_all_tokens=cp_all_tokens)

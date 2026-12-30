@@ -85,6 +85,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_memory,
     get_model,
     get_parallel,
     get_serving,
@@ -2228,7 +2229,12 @@ class Engram(nn.Module):
         table_dtype = getattr(quant_config, "get_engram_table_dtype", None)
         if table_dtype is not None:
             dtype = table_dtype(layer_id, num_embeddings, layout.head_dim, dtype)
-        self.embed = EngramEmbedding(
+        embedding_cls = EngramEmbedding
+        if get_memory().enable_hi_engram:
+            from sglang.srt.mem_cache.engram.deepseek import HiCacheEngramEmbedding
+
+            embedding_cls = HiCacheEngramEmbedding
+        self.embed = embedding_cls(
             num_embeddings,
             layout.head_dim,
             layer_id,

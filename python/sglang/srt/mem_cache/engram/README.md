@@ -16,7 +16,7 @@ storage.
 
 ## Model integration
 
-Currently supported: **Qwen4-Exp**, including Qwen3.8-Flash-Next PLE N-gram tables.
+Supported models include **DeepSeek-V4.1-Flash** and **Qwen4-Exp** (including Qwen3.8-Flash-Next PLE N-gram tables).
 Additional models can use the same byte-row storage contract.
 
 For vocab-parallel tables, `HiCacheVocabParallelEmbedding` preserves checkpoint
@@ -56,10 +56,39 @@ using these defaults. Malformed JSON, unsupported backends,
 unknown keys and invalid directory values are rejected when the Engram component
 is constructed, before allocating or loading its embedding weights.
 
+### DeepSeek-V4.1-Flash
+
+Run one CUDA engine per storage node with the same model path and revision.
+Use a matching [Mooncake Master and Python extension](https://github.com/kvcache-ai/Mooncake/pull/5129).
+For a two-node group, run this command on both hosts.
+
+```bash
+export MOONCAKE_MASTER=master-host:50051
+export NCCL_CUMEM_ENABLE=1
+python -m sglang.launch_server \
+  --model-path /models/DeepSeek-V4.1-Flash \
+  --tp-size 8 --ep-size 8 --attn-dp-size 8 \
+  --enable-hi-engram \
+  --hi-engram-config '{"backend":"deepep_rdma","assignment":"auto","group_size":2}'
+```
+
+For local storage, use `--enable-hi-engram` alone. Omit both HiCache flags
+to use native Engram. The native `--engram-config` and HiCache flags are
+mutually exclusive. These settings do not require PLE offload.
+
+Each layer has its own Store. The adapter packs 256 E4M3 bytes followed by
+eight E8M0 scale bytes per row. Local storage retains the TP row partition
+and exchanges results between ranks. In RDMA mode, each rank loads a disjoint
+part of its node's assigned hash columns into one shared staging buffer.
+The TP ranks must share `/dev/shm` with room for both layer shards. After a barrier, the Store publishes
+the columns and the adapter releases staging memory. Each caller looks up
+only its own tokens with global hash IDs. Both modes dequantize to BF16 on
+the caller's stream. The adapter requires the FP8 Engram checkpoint layout.
+
 ## Ownership and ordering
 
-For local storage, the first eager lookup publishes an immutable copy of the
-loaded CPU weights.
+DeepSeek publishes its immutable tables at the end of checkpoint loading.
+Qwen publishes local tables on the first eager lookup.
 Each table and TP rank owns an anonymous snapshot (`persistent=False`), so
 worker exit leaves no named table files and instances cannot reuse stale weights.
 After successful publication, the adapter releases the checkpoint parameter's

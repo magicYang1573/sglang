@@ -155,6 +155,11 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     # its legacy slot.
 
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
+    if cfg.enable_hi_engram:
+        if cfg.engram_config is not None:
+            raise ValueError("Choose either --enable-hi-engram or --engram-config")
+        if not get_platform().is_cuda:
+            raise ValueError("DeepSeek-V4.1 HiCache Engram requires CUDA")
     _resolve_engram_config(server_args)
 
     # Resolve before constructing the layers: fusion hides wq_a and wkv from
