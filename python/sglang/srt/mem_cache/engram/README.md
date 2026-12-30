@@ -92,6 +92,30 @@ the columns and the adapter releases staging memory. Each caller looks up
 only its own tokens with global hash IDs. Both modes dequantize to BF16 on
 the caller's stream. The adapter requires the FP8 Engram checkpoint layout.
 
+### Sharing a table across prefill and decode engines
+
+For a 3P1D deployment, start one engine per host. Use the same checkpoint,
+revision, TP size, and Mooncake Master on all four hosts. Set `ROLE=prefill`
+on three hosts and `ROLE=decode` on the fourth. Add the following arguments
+to each model's P/D launch command, replacing its Engram arguments. Set
+`IB_DEVICE` to the local HCA for KV transfers.
+
+```bash
+--disaggregation-mode "$ROLE" \
+--disaggregation-transfer-backend mooncake \
+--disaggregation-ib-device "$IB_DEVICE" \
+--enable-hi-engram \
+--hi-engram-config '{"backend":"deepep_rdma","assignment":"auto","group_size":4}'
+```
+
+Start all four engines before waiting for any one of them to become ready.
+They publish the table together. After publication each engine looks up its
+own token IDs independently. The three prefill engines and the decode engine
+each own six of the 24 hash heads per DeepSeek layer, or four of the 16 heads
+for Qwen3.8-Flash-Next. Set `group_size` to 1 on all four engines for a
+full-table baseline while keeping P/D routing and KV transport unchanged.
+For DeepSeek, keep the NCCL window setting above in both configurations.
+
 ## Ownership and ordering
 
 DeepSeek publishes its immutable tables at the end of checkpoint loading.
