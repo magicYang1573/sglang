@@ -999,9 +999,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
     def forward_idle(self, forward_batch: ForwardBatch) -> None:
         if not self.gather_dp_tokens:
             return
-        input_ids = forward_batch.input_ids.reshape(-1)
-        dummy_ids = input_ids.new_zeros((input_ids.shape[0], self.ngram_heads))
-        self._embed_ngram_ids(dummy_ids, forward_batch, input_ids.shape[0])
+        # An idle rank has no semantic IDs, even if DP padded input_ids.
+        self._embed_ngram_ids(
+            self.ngram_heads_offsets.expand(0, -1),
+            forward_batch,
+            forward_batch.input_ids.numel(),
+        )
 
     def forward(
         self,
@@ -1584,9 +1587,7 @@ class Qwen4ExpPLELayer(nn.Module):
             if not self.ple_embedding.gather_dp_tokens:
                 return
             physical_tokens = forward_batch.input_ids.numel()
-            ngram_ids = forward_batch.input_ids.new_zeros(
-                (physical_tokens, self.ple_embedding.ngram_heads)
-            )
+            ngram_ids = self.ple_embedding.ngram_heads_offsets.expand(0, -1)
         else:
             physical_tokens = batch.physical_tokens
             ngram_ids = self.ple_embedding.compute_ngram_ids(batch)
